@@ -7,6 +7,7 @@ using Whisper speech-to-text and ffmpeg.
 """
 
 import argparse
+import bisect
 import json
 import logging
 import math
@@ -779,28 +780,46 @@ def match_profanity(
     profanity_list: list[dict],
     combined_regex: re.Pattern
 ) -> list[dict]:
-    """Match transcribed words against profanity list using regex."""
+    """Match transcribed words against profanity list using regex.
+
+    Patterns are run over the words joined by spaces, so multi-word terms
+    ("god damn", "blow job") match too; a detection spans one or more words.
+    """
+    words = [w for w in words if w["word"].strip()]
+    if not words:
+        return []
+
+    text = " ".join(w["word"].strip() for w in words)
+
+    # Optimization: Quick check with combined regex
+    if not combined_regex.search(text):
+        return []
+
+    # Character offset at which each word starts inside text
+    offsets = []
+    pos = 0
+    for w in words:
+        offsets.append(pos)
+        pos += len(w["word"].strip()) + 1
+
     detections = []
-
-    # Check each word against all profanity patterns
-    for word_info in words:
-        word_clean = word_info["word"].strip(".,!?;:'\"")
-        
-        # Optimization: Quick check with combined regex
-        if not combined_regex.search(word_clean):
-            continue
-
-        for entry in profanity_list:
-            if entry["regex"].search(word_clean):
-                detections.append({
-                    "word": word_info["word"],
-                    "start": word_info["start"],
-                    "end": word_info["end"],
-                    "matched_id": entry["id"],
-                    "severity": entry["severity"],
-                    "tags": entry["tags"],
-                })
-                break  # Only match first profanity entry per word
+    claimed = set()
+    for entry in profanity_list:
+        for match in entry["regex"].finditer(text):
+            first = bisect.bisect_right(offsets, match.start()) - 1
+            last = bisect.bisect_right(offsets, match.end() - 1) - 1
+            span = range(first, last + 1)
+            if claimed.intersection(span):
+                continue  # A word only counts towards the first entry that matches it
+            claimed.update(span)
+            detections.append({
+                "word": " ".join(words[i]["word"].strip() for i in span),
+                "start": words[first]["start"],
+                "end": words[last]["end"],
+                "matched_id": entry["id"],
+                "severity": entry["severity"],
+                "tags": entry["tags"],
+            })
 
     # Sort by start time
     detections.sort(key=lambda x: x["start"])
