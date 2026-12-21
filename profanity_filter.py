@@ -753,10 +753,13 @@ def transcribe_audio(
     model = WhisperModel(model_name, device=device, compute_type=compute_type)
 
     logging.info("Transcribing audio (this may take a while)...")
+    # Conditioning each 30s window on the previous text drops words at segment
+    # boundaries and a bad window can carry through the rest of the file.
     segments, info = model.transcribe(
         str(audio_path),
         word_timestamps=True,
         language="en",
+        condition_on_previous_text=False,
     )
 
     words = []
