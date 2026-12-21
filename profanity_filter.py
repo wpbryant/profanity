@@ -90,6 +90,7 @@ def load_config(config_path: Path) -> dict:
         "whisper_mode": "local",  # "local" or "remote"
         "whisper_api_url": "http://192.168.1.135:9000",
         "whisper_api_timeout": 600,
+        "dialogue_mix": True,  # centre-weighted downmix for Whisper when the track has a centre channel
         "padding_before_ms": 100,
         "padding_after_ms": 150,
         "profanity_file": "en.json",
@@ -699,11 +700,21 @@ def get_english_track_index(streams: list[dict]) -> int:
     return -1
 
 
+# Emphasise the centre channel (dialogue) but keep some fronts, for mixes that spread dialogue across them
+DIALOGUE_MIX = "pan=mono|c0=FC+0.4*FL+0.4*FR"
+# ffmpeg accepts that mix on any layout (missing channels are silent), so only use it where a centre channel exists
+CENTRE_LAYOUTS = {
+    "3.0", "3.1", "4.0", "4.1", "5.0", "5.0(side)", "5.1", "5.1(side)",
+    "6.0", "6.1", "6.1(back)", "7.0", "7.1", "7.1(wide)",
+}
+
+
 def extract_audio(
     video_path: Path,
     output_path: Path,
     track_index: int = 0,
-    for_transcription: bool = True
+    for_transcription: bool = True,
+    dialogue_mix: bool = False
 ) -> None:
     """Extract audio track from video.
 
@@ -713,6 +724,8 @@ def extract_audio(
         track_index: Which audio track to extract
         for_transcription: If True, converts to mono 16kHz for Whisper.
                           If False, preserves original channels/sample rate.
+        dialogue_mix: With for_transcription, emphasise the centre channel
+                      instead of ffmpeg's default downmix.
     """
     cmd = [
         "ffmpeg",
@@ -724,6 +737,8 @@ def extract_audio(
     if for_transcription:
         # Mono 16kHz for Whisper
         cmd.extend(["-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1"])
+        if dialogue_mix:
+            cmd.extend(["-af", DIALOGUE_MIX])
     else:
         # Preserve original channels and sample rate
         cmd.extend(["-acodec", "pcm_s16le"])
@@ -753,8 +768,7 @@ def transcribe_audio(
     model = WhisperModel(model_name, device=device, compute_type=compute_type)
 
     logging.info("Transcribing audio (this may take a while)...")
-    # Conditioning each 30s window on the previous text drops words at segment
-    # boundaries and a bad window can carry through the rest of the file.
+    # Conditioning on the previous text drops words at segment boundaries and a bad window can cascade.
     segments, info = model.transcribe(
         str(audio_path),
         word_timestamps=True,
@@ -1147,7 +1161,13 @@ def process_video(
         # Extract mono audio for Whisper transcription
         log.info("Extracting audio for transcription...")
         reporter.step("extract", "Extracting audio")
-        extract_audio(video_path, audio_for_transcription, track_index, for_transcription=True)
+        layout = (audio_streams[track_index].get("channel_layout", "")
+                  if track_index < len(audio_streams) else "")
+        dialogue_mix = bool(config.get("dialogue_mix", True)) and layout in CENTRE_LAYOUTS
+        if dialogue_mix:
+            log.info("Using centre-channel mix for transcription")
+        extract_audio(video_path, audio_for_transcription, track_index,
+                      for_transcription=True, dialogue_mix=dialogue_mix)
 
         # Transcribe (local or remote)
         if config.get("whisper_mode") == "remote":

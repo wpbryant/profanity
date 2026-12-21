@@ -190,6 +190,7 @@ Edit `config.yaml` to customize behavior:
 # Whisper settings
 whisper_model: "base"    # tiny, base, small, medium, large
 whisper_device: "cuda"   # cuda or cpu
+dialogue_mix: true       # 5.1/7.1-style tracks: Whisper hears the centre channel plus quiet fronts, not a full downmix
 
 # Remote transcription (used when whisper_mode is "remote" or --remote flag is set)
 whisper_mode: "local"                # "local" or "remote"
@@ -376,9 +377,9 @@ If a file already has a "Clean" audio track:
 Logs are saved to `profanity_filter.log` in the same directory as your video files. This file is **append-only**, keeping a history of all runs for debugging.
 
 ## How It Works
-1. Extracts audio from video file
+1. Extracts audio from the video file: a mono 16 kHz mix for Whisper (centre-channel-weighted on surround tracks when `dialogue_mix` is on), then the original channels for the clean track
 2. Transcribes speech using Whisper with word-level timestamps (local or remote)
-3. Matches words against profanity list using regex patterns
+3. Matches the transcript against the profanity list's regex patterns, including multi-word terms such as `god damn`
 4. Generates ffmpeg filter to mute detected segments
 5. Creates clean audio track with muted profanity
 6. Adds clean track to original video file
