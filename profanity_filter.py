@@ -8,6 +8,8 @@ using Whisper speech-to-text and ffmpeg.
 
 import argparse
 import bisect
+import concurrent.futures
+import difflib
 import json
 import logging
 import math
@@ -19,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import wave
 from collections import Counter
 from pathlib import Path
 
@@ -91,6 +94,7 @@ def load_config(config_path: Path) -> dict:
         "whisper_api_url": "http://192.168.1.135:9000",
         "whisper_api_timeout": 600,
         "dialogue_mix": True,  # centre-weighted downmix for Whisper when the track has a centre channel
+        "subtitle_fallback": True,  # mute profanity that English subtitles show but the transcript missed
         "padding_before_ms": 100,
         "padding_after_ms": 150,
         "profanity_file": "en.json",
@@ -671,14 +675,14 @@ def check_dependencies() -> bool:
     return True
 
 
-def get_audio_info(video_path: Path) -> dict:
-    """Get audio stream information from video file."""
+def probe_streams(video_path: Path, selector: str) -> list[dict]:
+    """Streams of one kind ("a" audio, "s" subtitles) as reported by ffprobe."""
     cmd = [
         "ffprobe",
         "-v", "quiet",
         "-print_format", "json",
         "-show_streams",
-        "-select_streams", "a",
+        "-select_streams", selector,
         str(video_path),
     ]
 
@@ -688,6 +692,11 @@ def get_audio_info(video_path: Path) -> dict:
 
     data = json.loads(result.stdout)
     return data.get("streams", [])
+
+
+def get_audio_info(video_path: Path) -> list[dict]:
+    """Get audio stream information from video file."""
+    return probe_streams(video_path, "a")
 
 
 def get_english_track_index(streams: list[dict]) -> int:
@@ -750,6 +759,53 @@ def extract_audio(
         raise RuntimeError(f"Audio extraction failed: {result.stderr}")
 
 
+_whisper_models = {}
+
+
+def get_whisper_model(model_name: str, device: str) -> "WhisperModel":
+    """Load the local Whisper model, once per run."""
+    if WhisperModel is None:
+        raise RuntimeError(
+            "faster_whisper is not installed. Install it with: pip install faster-whisper\n"
+            "Or use remote transcription: --remote or whisper_mode: remote in config.yaml"
+        )
+    key = (model_name, device)
+    if key not in _whisper_models:
+        logging.info(f"Loading Whisper model '{model_name}' on {device}...")
+        compute_type = "float16" if device == "cuda" else "int8"
+        _whisper_models[key] = WhisperModel(model_name, device=device, compute_type=compute_type)
+    return _whisper_models[key]
+
+
+def transcribe_words(
+    model: "WhisperModel",
+    audio_path: Path,
+    initial_prompt: str = None,
+    on_progress=None
+) -> list[dict]:
+    """Transcribe audio with a local Whisper model into word-level timestamps."""
+    # Conditioning on the previous text drops words at segment boundaries and a bad window can cascade.
+    segments, info = model.transcribe(
+        str(audio_path),
+        word_timestamps=True,
+        language="en",
+        condition_on_previous_text=False,
+        initial_prompt=initial_prompt,
+    )
+
+    words = []
+    for segment in segments:
+        for word in segment.words or []:
+            words.append({
+                "word": word.word.strip(),
+                "start": word.start,
+                "end": word.end,
+            })
+            if on_progress:
+                on_progress(word.end, info.duration)
+    return words
+
+
 def transcribe_audio(
     audio_path: Path,
     model_name: str = "base",
@@ -757,39 +813,41 @@ def transcribe_audio(
     on_progress=None
 ) -> list[dict]:
     """Transcribe audio using local Whisper and return word-level timestamps."""
-    if WhisperModel is None:
-        raise RuntimeError(
-            "faster_whisper is not installed. Install it with: pip install faster-whisper\n"
-            "Or use remote transcription: --remote or whisper_mode: remote in config.yaml"
-        )
-
-    logging.info(f"Loading Whisper model '{model_name}' on {device}...")
-    compute_type = "float16" if device == "cuda" else "int8"
-    model = WhisperModel(model_name, device=device, compute_type=compute_type)
+    model = get_whisper_model(model_name, device)
 
     logging.info("Transcribing audio (this may take a while)...")
-    # Conditioning on the previous text drops words at segment boundaries and a bad window can cascade.
-    segments, info = model.transcribe(
-        str(audio_path),
-        word_timestamps=True,
-        language="en",
-        condition_on_previous_text=False,
-    )
-
-    words = []
-    for segment in segments:
-        if segment.words:
-            for word in segment.words:
-                words.append({
-                    "word": word.word.strip(),
-                    "start": word.start,
-                    "end": word.end,
-                })
-                if on_progress:
-                    on_progress(word.end, info.duration)
-
+    words = transcribe_words(model, audio_path, on_progress=on_progress)
     logging.info(f"Transcribed {len(words)} words")
     return words
+
+
+def word_tokens(text: str) -> list[str]:
+    """Lower-case words of a text, without punctuation."""
+    return re.findall(r"[\w']+", text.lower())
+
+
+def regex_spans(tokens: list[str], profanity_list: list[dict]) -> list[tuple[int, int, dict]]:
+    """(first, last) token indices and entry for each profanity match in tokens.
+
+    Patterns run over the tokens joined by spaces, so multi-word terms such as
+    "god damn" match; a word counts towards the first entry that matches it.
+    """
+    text = " ".join(tokens)
+    offsets, pos = [], 0
+    for token in tokens:
+        offsets.append(pos)
+        pos += len(token) + 1
+
+    spans, claimed = [], set()
+    for entry in profanity_list:
+        for match in entry["regex"].finditer(text):
+            first = bisect.bisect_right(offsets, match.start()) - 1
+            last = bisect.bisect_right(offsets, match.end() - 1) - 1
+            if claimed.intersection(range(first, last + 1)):
+                continue
+            claimed.update(range(first, last + 1))
+            spans.append((first, last, entry))
+    return spans
 
 
 def match_profanity(
@@ -797,51 +855,239 @@ def match_profanity(
     profanity_list: list[dict],
     combined_regex: re.Pattern
 ) -> list[dict]:
-    """Match transcribed words against profanity list using regex.
-
-    Patterns are run over the words joined by spaces, so multi-word terms
-    ("god damn", "blow job") match too; a detection spans one or more words.
-    """
+    """Match transcribed words against profanity list using regex; a detection spans one or more words."""
     words = [w for w in words if w["word"].strip()]
-    if not words:
-        return []
-
-    text = " ".join(w["word"].strip() for w in words)
+    tokens = [w["word"].strip() for w in words]
 
     # Optimization: Quick check with combined regex
-    if not combined_regex.search(text):
+    if not tokens or not combined_regex.search(" ".join(tokens)):
         return []
 
-    # Character offset at which each word starts inside text
-    offsets = []
-    pos = 0
-    for w in words:
-        offsets.append(pos)
-        pos += len(w["word"].strip()) + 1
-
-    detections = []
-    claimed = set()
-    for entry in profanity_list:
-        for match in entry["regex"].finditer(text):
-            first = bisect.bisect_right(offsets, match.start()) - 1
-            last = bisect.bisect_right(offsets, match.end() - 1) - 1
-            span = range(first, last + 1)
-            if claimed.intersection(span):
-                continue  # A word only counts towards the first entry that matches it
-            claimed.update(span)
-            detections.append({
-                "word": " ".join(words[i]["word"].strip() for i in span),
-                "start": words[first]["start"],
-                "end": words[last]["end"],
-                "matched_id": entry["id"],
-                "severity": entry["severity"],
-                "tags": entry["tags"],
-            })
+    detections = [{
+        "word": " ".join(tokens[first:last + 1]),
+        "start": words[first]["start"],
+        "end": words[last]["end"],
+        "matched_id": entry["id"],
+        "severity": entry["severity"],
+        "tags": entry["tags"],
+    } for first, last, entry in regex_spans(tokens, profanity_list)]
 
     # Sort by start time
     detections.sort(key=lambda x: x["start"])
 
     return detections
+
+
+# Subtitle fallback
+TEXT_SUBTITLE_CODECS = {"subrip", "ass", "ssa", "webvtt", "mov_text"}
+CUE_TIME = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+) --> (\d+):(\d+):(\d+)[,.](\d+)")
+CUE_SLACK = 0.5  # seconds a subtitle cue may start away from the speech it captions
+
+
+def read_english_subtitles(video_path: Path) -> list[tuple[float, float, str]]:
+    """Cues (start, end, text) of the file's first English text-subtitle track; empty if there is none."""
+    for stream in probe_streams(video_path, "s"):
+        language = stream.get("tags", {}).get("language", "").lower()
+        if language in ("eng", "en", "english") and stream.get("codec_name") in TEXT_SUBTITLE_CODECS:
+            logging.info(f"Subtitle fallback: reading subtitle stream {stream['index']} ({stream['codec_name']})")
+            cmd = ["ffmpeg", "-i", str(video_path), "-map", f"0:{stream['index']}", "-f", "srt", "-"]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                raise RuntimeError(f"Subtitle extraction failed: {result.stderr}")
+            return parse_srt(result.stdout)
+
+    logging.info("Subtitle fallback: no English text subtitle track")
+    return []
+
+
+def parse_srt(text: str) -> list[tuple[float, float, str]]:
+    """Cues (start seconds, end seconds, text) from SubRip text."""
+    cues = []
+    for block in re.split(r"\r?\n\s*\r?\n", text.strip()):
+        lines = block.splitlines()
+        for i, line in enumerate(lines):
+            times = CUE_TIME.match(line)
+            if times:
+                h1, m1, s1, ms1, h2, m2, s2, ms2 = map(int, times.groups())
+                body = " ".join(lines[i + 1:])
+                cues.append((
+                    h1 * 3600 + m1 * 60 + s1 + ms1 / 1000,
+                    h2 * 3600 + m2 * 60 + s2 + ms2 / 1000,
+                    re.sub(r"<[^>]+>|\{\\[^}]*\}", "", body).strip(),
+                ))
+                break
+    return cues
+
+
+def aligned_interval(
+    cue_tokens: list[str],
+    first: int,
+    last: int,
+    window: list[dict],
+    cue_start: float,
+    cue_end: float
+) -> tuple[float, float] | None:
+    """Start and end of where the cue's words first..last were spoken, placed by
+    matching the cue to the transcript's words inside it: the word itself when
+    the transcript heard it, otherwise the stretch between the nearest words
+    the two agree on. None when cue and transcript share no words.
+    """
+    said, said_in = [], []  # transcript tokens, and the transcript word each belongs to
+    for k, w in enumerate(window):
+        for token in word_tokens(w["word"]):
+            said.append(token)
+            said_in.append(k)
+    if not said:
+        return None
+
+    opcodes = difflib.SequenceMatcher(None, cue_tokens, said, autojunk=False).get_opcodes()
+    if not any(tag == "equal" for tag, *_ in opcodes):
+        return None
+
+    lines, before = {}, None  # per cue word: tag, and the nearest transcript tokens either side that it agrees with
+    for tag, i1, i2, j1, j2 in opcodes:
+        for i in range(i1, i2):
+            lines[i] = [tag, j1 + i - i1 if tag == "equal" else None, before, None]
+        if tag == "equal":
+            before = j2 - 1
+    after = None
+    for tag, i1, i2, j1, _j2 in reversed(opcodes):
+        for i in range(i1, i2):
+            lines[i][3] = after
+        if tag == "equal":
+            after = j1
+
+    starts, ends = [], []
+    for i in range(first, last + 1):
+        tag, j, before, after = lines[i]
+        if tag == "equal":
+            starts.append(window[said_in[j]]["start"])
+            ends.append(window[said_in[j]]["end"])
+        else:
+            # Missed or misheard: cover everything from the agreed word before it to the one after
+            starts.append(window[said_in[before]]["end"] if before is not None else cue_start)
+            ends.append(window[said_in[after]]["start"] if after is not None else cue_end)
+    start = max(cue_start - CUE_SLACK, min(starts))
+    end = min(cue_end + CUE_SLACK, max(ends))
+    return (start, end) if end > start else None
+
+
+def followed_cues(cues: list[tuple[float, float, str]], words: list[dict]) -> list[bool]:
+    """Whether each subtitle cue matches the transcript: at least half of the cue's words were heard inside it."""
+    said, said_at = [], []  # transcript tokens in time order, each with the time its word starts
+    for w in words:
+        for token in word_tokens(w["word"]):
+            said.append(token)
+            said_at.append(w["start"])
+
+    flags = []
+    for start, end, text in cues:
+        cue = Counter(word_tokens(text))
+        a = bisect.bisect_left(said_at, start - CUE_SLACK)
+        b = bisect.bisect_left(said_at, end + CUE_SLACK)
+        heard = Counter(said[a:b])
+        flags.append(bool(cue) and 2 * sum((cue & heard).values()) >= sum(cue.values()))
+    return flags
+
+
+def rechecked_interval(
+    audio_path: Path,
+    cue_start: float,
+    cue_end: float,
+    cue_text: str,
+    config: dict,
+    profanity_list: list[dict],
+    combined_regex: re.Pattern
+) -> tuple[float, float] | None:
+    """Start and end of the profanity heard when the cue's clip is transcribed
+    again with the cue as prompt, spanning every profanity word heard inside
+    the cue; None if none is.
+    """
+    pad = 2.0
+    offset = max(0.0, cue_start - pad)
+    with wave.open(str(audio_path)) as src:
+        rate = src.getframerate()
+        src.setpos(int(offset * rate))
+        frames = src.readframes(int((cue_end - offset + pad) * rate))
+        clip = audio_path.with_name("recheck.wav")
+        with wave.open(str(clip), "wb") as dst:
+            dst.setnchannels(src.getnchannels())
+            dst.setsampwidth(src.getsampwidth())
+            dst.setframerate(rate)
+            dst.writeframes(frames)
+
+    model = get_whisper_model(config["whisper_model"], config["whisper_device"])
+    heard = transcribe_words(model, clip, initial_prompt=cue_text)
+    inside = [d for d in match_profanity(heard, profanity_list, combined_regex)
+              if cue_start - CUE_SLACK <= d["start"] + offset <= cue_end + CUE_SLACK]
+    return (inside[0]["start"] + offset, inside[-1]["end"] + offset) if inside else None
+
+
+def subtitle_detections(
+    cues: list[tuple[float, float, str]],
+    audio_path: Path,
+    words: list[dict],
+    detections: list[dict],
+    config: dict,
+    profanity_list: list[dict],
+    combined_regex: re.Pattern,
+    log: logging.Logger
+) -> list[dict]:
+    """Detections for profanity that subtitles show on a cue the transcript missed.
+
+    A line that is nothing but the profanity is muted whole. Otherwise the word
+    is placed by matching the line's words to the transcript's or, if the two
+    share nothing, by transcribing the clip again with the line as prompt; if
+    that fails too, the whole cue is muted, but only where the neighbouring
+    cues match the audio.
+    """
+    missed = []
+    for n, (start, end, text) in enumerate(cues):
+        cue_tokens = word_tokens(text)
+        spans = regex_spans(cue_tokens, profanity_list)
+        if spans and not any(start - CUE_SLACK <= d["start"] <= end + CUE_SLACK for d in detections):
+            missed.append((n, start, end, text, cue_tokens, spans))
+    if not missed:
+        return []
+
+    # Subtitles only show where to mute when they follow this audio
+    follows = followed_cues(cues, words)
+    if sum(follows) < len(cues) / 2:
+        log.warning(f"Subtitles match the transcript in only {sum(follows)} of {len(cues)} cues; not using them")
+        return []
+
+    can_recheck = config.get("whisper_mode") != "remote" and WhisperModel is not None
+    added = []
+    for n, start, end, text, cue_tokens, spans in missed:
+        window = [w for w in words if start - CUE_SLACK <= w["start"] <= end + CUE_SLACK]
+        in_sync = (n > 0 and follows[n - 1]) or (n + 1 < len(cues) and follows[n + 1])
+        clip_hit = False  # (start, end) of profanity heard on a second pass over this cue; None if none
+        for first, last, entry in spans:
+            interval, how = None, "whole cue"
+            if last - first + 1 < len(cue_tokens):  # the line says more than the profanity itself
+                interval = aligned_interval(cue_tokens, first, last, window, start, end)
+                how = "matched to the transcript"
+                if interval is None and can_recheck:
+                    if clip_hit is False:
+                        clip_hit = rechecked_interval(audio_path, start, end, text, config, profanity_list, combined_regex)
+                    if clip_hit:
+                        interval, how = clip_hit, "re-transcribed the clip"
+            if interval is None and not in_sync:
+                log.info(f"  Subtitles show \"{entry['id']}\" at {start:.2f}s but the audio there does not match; leaving it")
+                continue
+            if interval is None:
+                interval = (start, end)
+            added.append({
+                "word": " ".join(cue_tokens[first:last + 1]),
+                "start": interval[0],
+                "end": interval[1],
+                "matched_id": entry["id"],
+                "severity": entry["severity"],
+                "tags": entry["tags"],
+                "source": f"subtitles, {how}",
+            })
+    log.info(f"Subtitle fallback: {len(added)} detection(s) on cues the transcript missed")
+    return added
 
 
 def merge_overlapping_ranges(
@@ -1061,9 +1307,10 @@ def write_log(
         f.write("Detections:\n")
         f.write("-" * 50 + "\n")
         for d in detections:
+            note = f" ({d['source']})" if d.get("source") else ""
             f.write(
                 f"  [{d['start']:.2f}s - {d['end']:.2f}s] "
-                f"\"{d['word']}\" (severity: {d['severity']}, tags: {d['tags']})\n"
+                f"\"{d['word']}\" (severity: {d['severity']}, tags: {d['tags']}){note}\n"
             )
 
         f.write("\nMuted Ranges:\n")
@@ -1169,6 +1416,12 @@ def process_video(
         extract_audio(video_path, audio_for_transcription, track_index,
                       for_transcription=True, dialogue_mix=dialogue_mix)
 
+        # Reading subtitles takes another pass over the file, so it runs while Whisper does
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        subtitle_task = (pool.submit(read_english_subtitles, video_path)
+                         if config.get("subtitle_fallback", True) else None)
+        pool.shutdown(wait=False)
+
         # Transcribe (local or remote)
         if config.get("whisper_mode") == "remote":
             from transcribe_remote import transcribe_remote
@@ -1200,6 +1453,13 @@ def process_video(
         log.info("Detecting profanity...")
         reporter.step("match", "Detecting profanity")
         detections = match_profanity(words, profanity_list, combined_regex)
+        if subtitle_task is not None:
+            try:
+                detections += subtitle_detections(subtitle_task.result(), audio_for_transcription, words, detections,
+                                                  config, profanity_list, combined_regex, log)
+                detections.sort(key=lambda d: d["start"])
+            except Exception as e:
+                log.warning(f"Subtitle fallback skipped: {e}")
         log.info(f"Found {len(detections)} profanity instances")
 
         # Build mute ranges
@@ -1212,7 +1472,8 @@ def process_video(
         if dry_run:
             log.info("Dry run - not creating output files")
             for d in detections:
-                log.info(f"  [{d['start']:.2f}s] \"{d['word']}\" (severity: {d['severity']})")
+                note = f" ({d['source']})" if d.get("source") else ""
+                log.info(f"  [{d['start']:.2f}s] \"{d['word']}\" (severity: {d['severity']}){note}")
             reporter.file_result(video_path, "done", f"dry run: {len(detections)} detections", len(detections))
             return {
                 "detections": detections,
@@ -1415,6 +1676,12 @@ def main():
         help="Disable the live progress display (use plain log output)",
     )
 
+    parser.add_argument(
+        "--no-subtitles",
+        action="store_true",
+        help="Disable the subtitle fallback for profanity the transcript missed",
+    )
+
     args = parser.parse_args()
 
     # Determine log directory based on input
@@ -1432,6 +1699,8 @@ def main():
     config = load_config(args.config)
     if args.remote:
         config["whisper_mode"] = "remote"
+    if args.no_subtitles:
+        config["subtitle_fallback"] = False
     logger.debug(f"Config: {config}")
 
     # Load profanity list

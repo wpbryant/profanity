@@ -119,6 +119,7 @@ See [Remote Transcription](#remote-transcription) for full setup details.
 | `--replace-clean` | `-o` | Overwrite existing clean tracks (force) |
 | `--cleanup` | | Interactive mode to remove duplicate/spam tracks |
 | `--no-tui` | | Disable the live progress display (plain log output) |
+| `--no-subtitles` | | Disable the [subtitle fallback](#subtitle-fallback) |
 | `--config` | `-c` | Specify custom config file |
 | `--verbose` | `-v` | Enable verbose logging |
 
@@ -191,6 +192,7 @@ Edit `config.yaml` to customize behavior:
 whisper_model: "base"    # tiny, base, small, medium, large
 whisper_device: "cuda"   # cuda or cpu
 dialogue_mix: true       # 5.1/7.1-style tracks: Whisper hears the centre channel plus quiet fronts, not a full downmix
+subtitle_fallback: true  # mute profanity that an English subtitle track shows but the transcript missed
 
 # Remote transcription (used when whisper_mode is "remote" or --remote flag is set)
 whisper_mode: "local"                # "local" or "remote"
@@ -367,6 +369,17 @@ The script automatically detects and selects the English audio track (tagged `en
 - If multiple English tracks exist, it selects the first one.
 - If no English track is found, it falls back to the configured `audio_track_index` (default: 0).
 
+### Subtitle Fallback
+Whisper sometimes drops or mishears a word. When the file has an English text subtitle track and a subtitle line contains a filtered word the transcript did not produce, the filter still mutes it. On by default (`subtitle_fallback: true`); turn it off with `subtitle_fallback: false` or `--no-subtitles`.
+
+The word is placed in the audio in this order:
+1. If the subtitle line is nothing but the profanity ("Fuck."), the whole line is muted.
+2. Otherwise the line is matched against Whisper's words: the word itself where Whisper heard something else in its place ("blowjob" heard as "dojo"), otherwise the stretch between the neighbouring words the two agree on.
+3. If the line shares nothing with the transcript, those few seconds of audio are transcribed again with the subtitle line as the prompt.
+4. As a last resort, the whole subtitle line is muted.
+
+Subtitles are only trusted where they match the audio: the fallback does nothing when fewer than half of the cues agree with the transcript, and never mutes a whole line unless a neighbouring line does. These detections are marked `(subtitles, ...)` in the log and in `.profanity.log`. The subtitle track is read in the background while Whisper runs. In remote mode step 3 is skipped.
+
 ### Interactive Safety Checks
 If a file already has a "Clean" audio track:
 - **Interactive**: Pauses and asks you to [Overwrite], [Skip], or [Create New].
@@ -380,9 +393,10 @@ Logs are saved to `profanity_filter.log` in the same directory as your video fil
 1. Extracts audio from the video file: a mono 16 kHz mix for Whisper (centre-channel-weighted on surround tracks when `dialogue_mix` is on), then the original channels for the clean track
 2. Transcribes speech using Whisper with word-level timestamps (local or remote)
 3. Matches the transcript against the profanity list's regex patterns, including multi-word terms such as `god damn`
-4. Generates ffmpeg filter to mute detected segments
-5. Creates clean audio track with muted profanity
-6. Adds clean track to original video file
+4. Checks the file's English subtitles, if any, for profanity the transcript missed (see [Subtitle Fallback](#subtitle-fallback))
+5. Generates ffmpeg filter to mute detected segments
+6. Creates clean audio track with muted profanity
+7. Adds clean track to original video file
 
 ## Output
 

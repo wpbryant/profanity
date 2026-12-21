@@ -2,6 +2,7 @@
 whisper_model: "medium"  # tiny, base, small, medium, large
 whisper_device: "cuda"  # or "cpu" for CPU
 dialogue_mix: true  # for 5.1/7.1-style tracks: Whisper hears the centre channel plus quiet fronts, not a full downmix
+subtitle_fallback: true  # when an English subtitle line has profanity the audio missed, locate and mute it from the subtitle
 
 # Remote Whisper settings (used when whisper_mode is "remote" or --remote flag is set)
 whisper_mode: "local"  # "local" = faster-whisper on this machine, "remote" = offload to API server
